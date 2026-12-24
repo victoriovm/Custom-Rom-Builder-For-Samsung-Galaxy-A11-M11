@@ -1,9 +1,6 @@
 name: Custom Rom Builder Samsung Galaxy A11/M11
 
 on:
-  push:
-    branches:
-      - main  # Change this to your desired branch
   workflow_dispatch:
     inputs:
       GSI:
@@ -25,7 +22,7 @@ jobs:
 
     steps:
     - name: Checkout Repository
-      uses: actions/checkout@v2
+      uses: actions/checkout@v4
 
     - name: Install Dependencies
       run: |
@@ -34,10 +31,18 @@ jobs:
         
     - name: Preparing Files
       run: |
-        wget https://sourceforge.net/projects/samsung-galaxy-a01-m01/files/a11q.zip
-        git clone https://github.com/abiES76/Custom-Rom-Builder-For-Samsung-Galaxy-A11-M11
-        unzip a11q.zip
-        rm -r a11q.zip
+        wget --tries=5 --timeout=60 \
+          -O a11q.zip \
+          "https://downloads.sourceforge.net/project/a11q/a11q.zip"
+
+        unzip -tq a11q.zip
+        unzip -o a11q.zip
+        rm a11q.zip
+
+        chmod +x arm32_git arm64_git
+        chmod +x ./bin/*
+
+        ls -lah
 
     - name: Downloading your GSI
       run: |
