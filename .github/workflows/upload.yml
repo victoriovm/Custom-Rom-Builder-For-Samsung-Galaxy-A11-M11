@@ -1,61 +1,332 @@
-name: Custom Rom Builder Samsung Galaxy A11/M11
+name: Galaxy A11 M11 - GSI com ajuste EXT4
 
 on:
   workflow_dispatch:
     inputs:
       GSI:
-        description: 'direct link for Gsi image '
+        description: 'URL HTTPS da GSI (.img, .xz, .gz ou .7z)'
         required: true
-        default: 'https://sourceforge.net/projects/andyyan-gsi/files/lineage-19.x/lineage-19.1-20230715-UNOFFICIAL-a64_bgN.img.xz'        
+        type: string
+
       ARCH:
-        description: 'ARM64 or ARM32?'
+        description: '32 para A64 ou 64 para ARM64'
+        type: choice
         required: true
-        default: '32'                
+        options:
+          - '64'
+          - '32'
+
       NAME:
-        description: 'Rom Name'
+        description: 'Nome do artefato'
         required: true
-        default: 'LineageOS_19.1_A11_M11_ARM32_Gapps'                
+        type: string
+        default: Galaxy-A11-M11
+
+permissions:
+  contents: read
 
 jobs:
   Build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    env:
+      ARCH: ${{ inputs.ARCH }}
 
     steps:
-    - name: Checkout Repository
-      uses: actions/checkout@v4
+      - name: Instalar ferramentas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            e2fsprogs \
+            android-sdk-libsparse-utils \
+            zip \
+            unzip \
+            xz-utils \
+            p7zip-full \
+            file \
+            curl
 
-    - name: Install Dependencies
-      run: |
-        sudo apt update
-        sudo apt install -y zip xz-utils unzip p7zip-full wget
-        
-    - name: Preparing Files
-      run: |
-        wget --tries=5 --timeout=60 \
-          -O a11q.zip \
-          "https://downloads.sourceforge.net/project/a11q/a11q.zip"
+      - name: Baixar e converter a GSI
+        env:
+          URL: ${{ inputs.GSI }}
+        run: |
+          set -euo pipefail
 
-        unzip -tq a11q.zip
-        unzip -o a11q.zip
-        rm a11q.zip
+          mkdir -p temp
 
-        chmod +x arm32_git arm64_git
-        chmod +x ./bin/*
+          curl --proto '=https' \
+            --retry 3 \
+            -fL \
+            -o pacote \
+            -- "$URL"
 
-        ls -lah
+          echo "Formato do arquivo baixado:"
+          file pacote
 
-    - name: Downloading your GSI
-      run: |
-        wget -P "./temp" ${{ github.event.inputs.GSI }} 
-        chmod 755 *
-        chmod 755 ./bin/*
+          case "$(file -b --mime-type pacote)" in
+            application/x-xz)
+              xz -dc pacote > temp/system.img
+              ;;
 
-    - name: Building
-      run: |
-        ./arm${{ github.event.inputs.ARCH }}_git
-        
-    - name: Uploading The Zip
-      uses: actions/upload-artifact@v4
-      with:
-        name: ${{ github.event.inputs.NAME }}   # Replace with a suitable name
-        path: zip/Custom_Rom_SDM450.zip
+            application/gzip|application/x-gzip)
+              gzip -dc pacote > temp/system.img
+              ;;
+
+            application/x-7z-compressed)
+              7z x -so pacote '*.img' -r > temp/system.img
+              ;;
+
+            text/*|application/json)
+              echo "::error::O link não retornou uma imagem"
+              exit 1
+              ;;
+
+            *)
+              mv pacote temp/system.img
+              ;;
+          esac
+
+          rm -f pacote
+
+          if [[ "$(file -b temp/system.img)" == *"Android sparse image"* ]]; then
+            echo "Convertendo imagem sparse para RAW..."
+
+            simg2img temp/system.img temp/raw.img
+
+            mv temp/raw.img temp/system.img
+          fi
+
+          file temp/system.img
+          ls -lh temp/
+
+      - name: Redimensionar GSI automaticamente
+        run: |
+          set -euo pipefail
+
+          img=temp/system.img
+          limit=$((3272 * 1024 * 1024))
+
+          before=$(stat -c %s "$img")
+
+          fs=$(blkid -p -o value -s TYPE "$img" || true)
+
+          echo "========================================"
+          echo "Sistema de arquivos: $fs"
+          echo "Tamanho original: $((before / 1048576)) MiB"
+          echo "Limite: $((limit / 1048576)) MiB"
+          echo "========================================"
+
+          case "$fs" in
+            ext4|erofs)
+              ;;
+            *)
+              file "$img"
+              echo "::error::Formato incompatível ou imagem inválida"
+              exit 1
+              ;;
+          esac
+
+          if (( before > limit )); then
+
+            echo "Imagem acima do limite."
+
+            if [[ "$fs" != ext4 ]]; then
+              echo "::error::EROFS acima de 3272 MiB. Use uma GSI menor."
+              exit 1
+            fi
+
+            echo "Verificando integridade EXT4..."
+
+            rc=0
+            e2fsck -fy "$img" || rc=$?
+
+            if (( rc > 1 )); then
+              echo "::error::e2fsck falhou ($rc)"
+              exit 1
+            fi
+
+            echo "Reduzindo imagem ao tamanho mínimo..."
+
+            resize2fs -M "$img"
+
+            echo "Verificando integridade após redução..."
+
+            e2fsck -fn "$img"
+
+          else
+            echo "A imagem já está dentro do limite."
+          fi
+
+          after=$(stat -c %s "$img")
+
+          echo "========================================"
+          echo "Original: $((before / 1048576)) MiB"
+          echo "Final: $((after / 1048576)) MiB"
+          echo "Economia: $(( (before-after) / 1048576 )) MiB"
+          echo "========================================"
+
+          if (( after > limit )); then
+            echo "::error::Ainda excede o limite em $(( (after-limit+1048575)/1048576 )) MiB."
+            exit 1
+          fi
+
+          echo "GSI aprovada!"
+
+      - name: Preparar base SDM450
+        run: |
+          set -euo pipefail
+
+          [[ "$ARCH" == 32 || "$ARCH" == 64 ]]
+
+          echo "Baixando arquivos do Galaxy A11/M11..."
+
+          curl -fL \
+            --retry 3 \
+            -o base.zip \
+            https://downloads.sourceforge.net/project/a11q/a11q.zip
+
+          echo "Verificando ZIP..."
+
+          unzip -tq base.zip
+
+          unzip -q base.zip \
+            "super/arm$ARCH/sdm450_arm$ARCH.zip" \
+            "prebuilt/sdm450_$ARCH.zip" \
+            bin/lpunpack \
+            bin/lpmake
+
+          chmod +x bin/lp*
+
+          echo "Extraindo super.img..."
+
+          unzip -p \
+            "super/arm$ARCH/sdm450_arm$ARCH.zip" \
+            '*super.img.xz' | xz -dc > super.img
+
+          echo "Extraindo boot.img..."
+
+          mkdir -p zip
+
+          unzip -q \
+            "prebuilt/sdm450_$ARCH.zip" \
+            'META-INF/*' \
+            boot.img \
+            -d zip
+
+          test -s zip/boot.img
+          test -d zip/META-INF
+          test -s super.img
+
+          rm -f base.zip
+
+          ls -lh
+          df -h .
+
+      - name: Reconstruir partição SUPER
+        run: |
+          set -euo pipefail
+
+          capacity=$(stat -c %s super.img)
+
+          echo "Capacidade SUPER: $((capacity / 1048576)) MiB"
+
+          for p in product odm vendor; do
+
+            echo "Extraindo $p..."
+
+            ./bin/lpunpack -p "$p" super.img
+
+            mv "$p.img" temp/
+
+          done
+
+          rm super.img
+
+          total=0
+          args=()
+
+          for p in system vendor product odm; do
+
+            test -s "temp/$p.img"
+
+            bytes=$(stat -c %s "temp/$p.img")
+
+            echo "$p: $((bytes / 1048576)) MiB"
+
+            total=$((total + bytes))
+
+            args+=(
+              --partition "$p:readonly:$bytes:main"
+              --image "$p=temp/$p.img"
+            )
+
+          done
+
+          echo "========================================"
+          echo "Total: $((total / 1048576)) MiB"
+          echo "Capacidade: $((capacity / 1048576)) MiB"
+          echo "Disponível: $(( (capacity-total) / 1048576 )) MiB"
+          echo "========================================"
+
+          if (( total >= capacity )); then
+            echo "::error::As partições não cabem na SUPER"
+            exit 1
+          fi
+
+          echo "Reconstruindo SUPER..."
+
+          ./bin/lpmake \
+            --metadata-size 65536 \
+            --metadata-slots 2 \
+            --super-name super \
+            --device "super:$capacity" \
+            --group "main:$total" \
+            "${args[@]}" \
+            --output super.new.img
+
+          test -s super.new.img
+
+          ls -lh super.new.img
+
+      - name: Compactar ROM
+        run: |
+          set -euo pipefail
+
+          echo "Compactando SUPER..."
+
+          xz -T2 -c super.new.img > zip/super.new.img.xz
+
+          echo "Verificando compactação..."
+
+          xz -t zip/super.new.img.xz
+
+          echo "Criando ZIP instalável..."
+
+          (
+            cd zip
+
+            zip -0 -r ../Custom_Rom_SDM450.zip \
+              boot.img \
+              super.new.img.xz \
+              META-INF
+          )
+
+          echo "Verificando ZIP final..."
+
+          unzip -tq Custom_Rom_SDM450.zip
+
+          sha256sum Custom_Rom_SDM450.zip
+
+          ls -lh Custom_Rom_SDM450.zip
+
+          echo "Build concluído!"
+
+      - name: Upload da ROM
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.NAME }}
+          path: Custom_Rom_SDM450.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
