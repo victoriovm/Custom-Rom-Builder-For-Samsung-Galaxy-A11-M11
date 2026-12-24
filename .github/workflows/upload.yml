@@ -89,6 +89,24 @@ jobs:
 
           rm -f pacote
 
+          if [[ "$(file -b temp/system.img)" == *"tar archive"* ]]; then
+            echo "Extraindo TAR..."
+            mkdir -p temp/tar
+            tar -xf temp/system.img -C temp/tar
+            rm temp/system.img
+
+            found=$(find temp/tar -type f -name '*.img' | head -n1)
+
+            if [[ -z "$found" ]]; then
+              echo "::error::Nenhum .img dentro do TAR"
+              find temp/tar -type f
+              exit 1
+            fi
+
+            mv "$found" temp/system.img
+            rm -rf temp/tar
+          fi
+
           if [[ "$(file -b temp/system.img)" == *"Android sparse image"* ]]; then
             echo "Convertendo imagem sparse para RAW..."
 
